@@ -1,0 +1,279 @@
+name: "Hadolint - Dockerfile Linting"
+
+on:
+  push:
+    branches: [ "main", "master", "develop" ]
+    paths:
+      - '**/Dockerfile*'
+      - '**/dockerfile*'
+      - '.github/workflows/hadolint.yml'
+  pull_request:
+    branches: [ "main", "master" ]
+    paths:
+      - '**/Dockerfile*'
+      - '**/dockerfile*'
+      - '.github/workflows/hadolint.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  hadolint:
+    name: Dockerfile Linting
+    runs-on: ubuntu-latest
+    continue-on-error: true  # Non-blocking initially
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Find Dockerfiles
+      id: find-dockerfiles
+      run: |
+        # Find all Dockerfile-like files
+        dockerfiles=$(find . -name "Dockerfile*" -o -name "dockerfile*" -type f | grep -v ".git" | head -20)
+        
+        if [ -z "$dockerfiles" ]; then
+          echo "has-dockerfiles=false" >> $GITHUB_OUTPUT
+          echo "No Dockerfiles found in repository"
+        else
+          echo "has-dockerfiles=true" >> $GITHUB_OUTPUT
+          echo "dockerfile-list<<EOF" >> $GITHUB_OUTPUT
+          echo "$dockerfiles" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          echo "Found Dockerfiles:"
+          echo "$dockerfiles"
+        fi
+
+    - name: Set up Hadolint
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      run: |
+        # Download and install hadolint
+        wget -O hadolint https://github.com/hadolint/hadolint/releases/latest/download/hadolint-Linux-x86_64
+        chmod +x hadolint
+        sudo mv hadolint /usr/local/bin/
+
+    - name: Create Hadolint config
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      run: |
+        # Create .hadolint.yaml with appropriate rules for dSIPRouter
+        cat > .hadolint.yaml << 'EOF'
+        failure-threshold: error
+        format: json
+        
+        ignored:
+          # Ignore version pinning for system packages (common in projects)
+          - DL3008  # Pin versions in apt get install
+          - DL3009  # Delete the apt-get lists after installing something
+          - DL3015  # Avoid additional packages by specifying --no-install-recommends
+          
+        trusted-registries:
+          - docker.io
+          - registry-1.docker.io
+          
+        # Override default shell check
+        override:
+          error: []
+          warning: []
+          info: []
+        EOF
+
+    - name: Run Hadolint on all Dockerfiles
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      run: |
+        mkdir -p hadolint-results
+        
+        # Process each Dockerfile
+        echo '${{ steps.find-dockerfiles.outputs.dockerfile-list }}' | while IFS= read -r dockerfile; do
+          if [ -n "$dockerfile" ] && [ -f "$dockerfile" ]; then
+            echo "Linting: $dockerfile"
+            
+            # Generate safe filename for output
+            output_name=$(echo "$dockerfile" | tr '/' '_' | tr '.' '_')
+            
+            # Run hadolint and capture results
+            hadolint --config .hadolint.yaml --format json "$dockerfile" > "hadolint-results/${output_name}.json" || true
+            hadolint --config .hadolint.yaml --format tty "$dockerfile" > "hadolint-results/${output_name}.txt" || true
+            
+            echo "Results saved to hadolint-results/${output_name}.*"
+          fi
+        done
+
+    - name: Generate Hadolint summary
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      run: |
+        echo "# 🐳 Dockerfile Linting Results" > hadolint-summary.md
+        echo "" >> hadolint-summary.md
+        echo "**Scan Date**: $(date -u)" >> hadolint-summary.md
+        echo "**Tool**: Hadolint" >> hadolint-summary.md
+        echo "" >> hadolint-summary.md
+        
+        # Process each result file
+        total_issues=0
+        total_files=0
+        
+        for json_file in hadolint-results/*.json; do
+          if [ -f "$json_file" ]; then
+            dockerfile=$(basename "$json_file" .json | tr '_' '/')
+            total_files=$((total_files + 1))
+            
+            # Count issues in this file
+            file_issues=$(jq length "$json_file" 2>/dev/null || echo 0)
+            total_issues=$((total_issues + file_issues))
+            
+            echo "## $dockerfile" >> hadolint-summary.md
+            echo "" >> hadolint-summary.md
+            
+            if [ "$file_issues" -eq 0 ]; then
+              echo "✅ **No issues found**" >> hadolint-summary.md
+            else
+              echo "⚠️ **$file_issues issues found**" >> hadolint-summary.md
+              echo "" >> hadolint-summary.md
+              
+              # Extract and display issues
+              jq -r '.[] | "- **\(.level | ascii_upcase)**: \(.message) (Rule: \(.code))"' "$json_file" >> hadolint-summary.md 2>/dev/null || echo "- Could not parse issues details" >> hadolint-summary.md
+            fi
+            
+            echo "" >> hadolint-summary.md
+          fi
+        done
+        
+        # Add summary statistics
+        sed -i "3a\\**Files Scanned**: $total_files" hadolint-summary.md
+        sed -i "4a\\**Total Issues**: $total_issues" hadolint-summary.md
+        sed -i "5a\\" hadolint-summary.md
+        
+        echo "" >> hadolint-summary.md
+        echo "## Recommendations" >> hadolint-summary.md
+        echo "" >> hadolint-summary.md
+        echo "- **ERROR level issues**: Should be fixed as they represent security or functionality problems" >> hadolint-summary.md
+        echo "- **WARNING level issues**: Should be addressed to follow best practices" >> hadolint-summary.md
+        echo "- **INFO level issues**: Optional improvements for better maintainability" >> hadolint-summary.md
+        echo "" >> hadolint-summary.md
+        echo "*Note: Some rules are ignored in the configuration to reduce noise for this project type.*" >> hadolint-summary.md
+
+    - name: Convert results to SARIF format
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      run: |
+        # Create a basic SARIF file from Hadolint JSON results
+        cat > convert-to-sarif.py << 'EOF'
+        import json
+        import os
+        from datetime import datetime
+        
+        sarif_template = {
+            "version": "2.1.0",
+            "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+            "runs": [{
+                "tool": {
+                    "driver": {
+                        "name": "Hadolint",
+                        "version": "latest",
+                        "informationUri": "https://github.com/hadolint/hadolint"
+                    }
+                },
+                "results": []
+            }]
+        }
+        
+        results_dir = "hadolint-results"
+        for filename in os.listdir(results_dir):
+            if filename.endswith('.json'):
+                dockerfile = filename.replace('.json', '').replace('_', '/')
+                filepath = os.path.join(results_dir, filename)
+                
+                try:
+                    with open(filepath, 'r') as f:
+                        hadolint_results = json.load(f)
+                    
+                    for issue in hadolint_results:
+                        sarif_result = {
+                            "ruleId": issue.get('code', 'HADOLINT_UNKNOWN'),
+                            "level": "error" if issue.get('level') == 'error' else "warning",
+                            "message": {
+                                "text": issue.get('message', 'Unknown issue')
+                            },
+                            "locations": [{
+                                "physicalLocation": {
+                                    "artifactLocation": {
+                                        "uri": dockerfile
+                                    },
+                                    "region": {
+                                        "startLine": issue.get('line', 1)
+                                    }
+                                }
+                            }]
+                        }
+                        sarif_template["runs"][0]["results"].append(sarif_result)
+                        
+                except Exception as e:
+                    print(f"Error processing {filename}: {e}")
+        
+        with open('hadolint-results.sarif', 'w') as f:
+            json.dump(sarif_template, f, indent=2)
+        
+        print(f"Generated SARIF with {len(sarif_template['runs'][0]['results'])} findings")
+        EOF
+        
+        python convert-to-sarif.py
+
+    - name: Upload SARIF results to GitHub Security tab
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: 'hadolint-results.sarif'
+
+    - name: Upload Hadolint artifacts
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      uses: actions/upload-artifact@v3
+      with:
+        name: hadolint-results-${{ github.sha }}
+        path: |
+          hadolint-results/
+          hadolint-summary.md
+          hadolint-results.sarif
+          .hadolint.yaml
+
+    - name: Comment PR with results
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true' && github.event_name == 'pull_request'
+      uses: actions/github-script@v6
+      with:
+        script: |
+          const fs = require('fs');
+          
+          if (fs.existsSync('hadolint-summary.md')) {
+            const summary = fs.readFileSync('hadolint-summary.md', 'utf8');
+            
+            // Limit comment size
+            const maxLength = 10000;
+            const truncatedSummary = summary.length > maxLength 
+              ? summary.substring(0, maxLength) + '\n\n*... (truncated, see full report in artifacts)*'
+              : summary;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `${truncatedSummary}\n\n*This check is currently non-blocking. Download the workflow artifacts for detailed reports.*`
+            });
+          }
+
+    - name: Add summary to job output
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'true'
+      run: |
+        if [ -f hadolint-summary.md ]; then
+          cat hadolint-summary.md >> $GITHUB_STEP_SUMMARY
+        fi
+
+    - name: No Dockerfiles found
+      if: steps.find-dockerfiles.outputs.has-dockerfiles == 'false'
+      run: |
+        echo "## 🐳 Dockerfile Linting" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Status**: Skipped - No Dockerfiles found in repository" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "This workflow will automatically run when Dockerfiles are added to the repository." >> $GITHUB_STEP_SUMMARY

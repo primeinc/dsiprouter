@@ -1,0 +1,232 @@
+name: "CI - Lint and Test"
+
+on:
+  push:
+    branches: [ "main", "master", "develop" ]
+  pull_request:
+    branches: [ "main", "master" ]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  python-quality:
+    name: Python Code Quality
+    runs-on: ubuntu-latest
+    continue-on-error: true  # Non-blocking initially
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+        cache: 'pip'
+
+    - name: Check for Python files
+      id: check-python
+      run: |
+        if find . -name "*.py" -not -path "./.*" | head -1 | grep -q .; then
+          echo "has-python=true" >> $GITHUB_OUTPUT
+        else
+          echo "has-python=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Install Python dependencies
+      if: steps.check-python.outputs.has-python == 'true'
+      run: |
+        python -m pip install --upgrade pip
+        # Install linting tools
+        pip install flake8 black isort bandit safety
+        # Install app dependencies if they exist
+        if [ -f gui/requirements.txt ]; then
+          pip install -r gui/requirements.txt || echo "Some dependencies failed, continuing..."
+        fi
+
+    - name: Check code formatting with Black
+      if: steps.check-python.outputs.has-python == 'true'
+      run: |
+        black --check --diff gui/ || echo "Black formatting issues found (not failing build)"
+
+    - name: Check import sorting with isort
+      if: steps.check-python.outputs.has-python == 'true'
+      run: |
+        isort --check-only --diff gui/ || echo "Import sorting issues found (not failing build)"
+
+    - name: Lint with flake8
+      if: steps.check-python.outputs.has-python == 'true'
+      run: |
+        # Stop the build if there are Python syntax errors or undefined names
+        flake8 gui/ --count --select=E9,F63,F7,F82 --show-source --statistics || echo "Critical flake8 errors found (not failing build)"
+        # Exit-zero treats all errors as warnings
+        flake8 gui/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+    - name: Security scan with Bandit
+      if: steps.check-python.outputs.has-python == 'true'
+      run: |
+        bandit -r gui/ -f json -o bandit-report.json || echo "Bandit security issues found (not failing build)"
+        if [ -f bandit-report.json ]; then
+          echo "Bandit security scan completed"
+        fi
+
+    - name: Check dependencies for vulnerabilities
+      if: steps.check-python.outputs.has-python == 'true'
+      run: |
+        safety check --json || echo "Safety vulnerability check completed (not failing build)"
+
+  docker-quality:
+    name: Docker Quality
+    runs-on: ubuntu-latest
+    continue-on-error: true  # Non-blocking initially
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Check for Docker files
+      id: check-docker
+      run: |
+        if find . -name "Dockerfile*" -o -name "docker-compose*.yml" | head -1 | grep -q .; then
+          echo "has-docker=true" >> $GITHUB_OUTPUT
+        else
+          echo "has-docker=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Run Hadolint (Dockerfile linting)
+      if: steps.check-docker.outputs.has-docker == 'true'
+      uses: hadolint/hadolint-action@v3.1.0
+      with:
+        dockerfile: docker/dsiprouter/dockerfile
+        failure-threshold: error
+        ignore: DL3008,DL3009  # Ignore apt version pinning warnings initially
+
+    - name: Validate docker-compose files
+      if: steps.check-docker.outputs.has-docker == 'true'
+      run: |
+        if [ -f docker-compose.yml ]; then
+          docker-compose config -q || echo "docker-compose validation issues found (not failing build)"
+        fi
+
+  shell-quality:
+    name: Shell Script Quality  
+    runs-on: ubuntu-latest
+    continue-on-error: true  # Non-blocking initially
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Check for shell scripts
+      id: check-shell
+      run: |
+        if find . -name "*.sh" -not -path "./.*" | head -1 | grep -q .; then
+          echo "has-shell=true" >> $GITHUB_OUTPUT
+        else
+          echo "has-shell=false" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Run ShellCheck
+      if: steps.check-shell.outputs.has-shell == 'true'
+      uses: ludeeus/action-shellcheck@master
+      with:
+        severity: error
+        ignore_paths: >-
+          .git
+          node_modules
+        ignore_names: >-
+          .DS_Store
+      env:
+        SHELLCHECK_OPTS: -e SC1091 -e SC2034  # Ignore source file not found and unused variables
+
+  basic-tests:
+    name: Basic Smoke Tests
+    runs-on: ubuntu-latest
+    continue-on-error: true  # Non-blocking initially
+    
+    services:
+      mysql:
+        image: mysql:5.7
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: yes
+          MYSQL_DATABASE: kamailio
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        if [ -f gui/requirements.txt ]; then
+          # Install only core dependencies for basic testing
+          pip install flask sqlalchemy pymysql || echo "Some dependencies failed"
+        fi
+
+    - name: Basic import test
+      run: |
+        cd gui
+        python -c "
+        try:
+            import dsiprouter
+            print('✓ Main application module imports successfully')
+        except Exception as e:
+            print(f'✗ Import failed: {e}')
+            
+        try:
+            import settings
+            print('✓ Settings module imports successfully')  
+        except Exception as e:
+            print(f'✗ Settings import failed: {e}')
+        " || echo "Import tests completed with issues (not failing build)"
+
+    - name: Configuration validation test
+      run: |
+        cd gui
+        python -c "
+        import os
+        import sys
+        
+        # Test basic configuration loading
+        try:
+            os.environ['KAM_DB_HOST'] = 'localhost'
+            os.environ['KAM_DB_NAME'] = 'kamailio'  
+            os.environ['KAM_DB_USER'] = 'test'
+            os.environ['KAM_DB_PASS'] = 'test'
+            import settings
+            print('✓ Configuration loads with environment variables')
+        except Exception as e:
+            print(f'✗ Configuration loading failed: {e}')
+        " || echo "Configuration test completed with issues (not failing build)"
+
+  generate-summary:
+    name: Generate Test Summary
+    runs-on: ubuntu-latest
+    needs: [python-quality, docker-quality, shell-quality, basic-tests]
+    if: always()
+    
+    steps:
+    - name: Generate Summary
+      run: |
+        echo "## CI Quality Check Summary" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "| Check | Status |" >> $GITHUB_STEP_SUMMARY  
+        echo "|-------|--------|" >> $GITHUB_STEP_SUMMARY
+        echo "| Python Quality | ${{ needs.python-quality.result }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Docker Quality | ${{ needs.docker-quality.result }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Shell Quality | ${{ needs.shell-quality.result }} |" >> $GITHUB_STEP_SUMMARY
+        echo "| Basic Tests | ${{ needs.basic-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Note**: All checks are currently non-blocking to avoid disrupting existing workflows." >> $GITHUB_STEP_SUMMARY

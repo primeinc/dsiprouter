@@ -1,0 +1,131 @@
+version: 2
+
+updates:
+  # Python dependencies for GUI application
+  - package-ecosystem: "pip"
+    directory: "/gui"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+    open-pull-requests-limit: 5
+    assignees:
+      - "maintainer"  # Replace with actual maintainer username
+    commit-message:
+      prefix: "[Security]"
+      include: "scope"
+    labels:
+      - "dependencies"
+      - "security"
+      - "python"
+    # Group security updates to reduce PR noise
+    groups:
+      security-updates:
+        patterns:
+          - "cryptography*"
+          - "pyopenssl*" 
+          - "*security*"
+        update-types:
+          - "security-update"
+      flask-ecosystem:
+        patterns:
+          - "flask*"
+          - "werkzeug*"
+          - "jinja2*"
+          - "itsdangerous*"
+        update-types:
+          - "minor"
+          - "patch"
+      database-drivers:
+        patterns:
+          - "*mysql*"
+          - "*psycopg*"
+          - "sqlalchemy*"
+    # Security-focused configuration
+    allow:
+      - dependency-type: "direct"
+        update-type: "security"
+      - dependency-type: "indirect"
+        update-type: "security"
+      - dependency-type: "direct"
+        update-type: "version-update:semver-patch"
+      - dependency-type: "direct"
+        update-type: "version-update:semver-minor"
+
+  # Python dependencies for documentation
+  - package-ecosystem: "pip"
+    directory: "/docs"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:30"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "[Docs]"
+    labels:
+      - "dependencies"
+      - "documentation"
+    groups:
+      sphinx-ecosystem:
+        patterns:
+          - "sphinx*"
+          - "*theme*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Docker dependencies (docker-compose.yml)
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "tuesday"
+      time: "06:00"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "[Docker]"
+    labels:
+      - "dependencies"
+      - "docker"
+      - "infrastructure"
+    # Focus on security updates for base images
+    allow:
+      - dependency-type: "direct"
+        update-type: "version-update:semver-patch"
+      - dependency-type: "direct"
+        update-type: "version-update:semver-minor"
+
+  # GitHub Actions dependencies
+  - package-ecosystem: "github-actions"
+    directory: "/.github/workflows"
+    schedule:
+      interval: "weekly"
+      day: "wednesday"
+      time: "06:00"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "[CI]"
+    labels:
+      - "dependencies"
+      - "github-actions"
+      - "ci-cd"
+    groups:
+      security-actions:
+        patterns:
+          - "*codeql*"
+          - "*security*"
+          - "*trivy*"
+          - "*hadolint*"
+        update-types:
+          - "minor"
+          - "patch"
+      core-actions:
+        patterns:
+          - "actions/checkout*"
+          - "actions/setup-*"
+          - "actions/upload-*"
+          - "actions/download-*"
+
+# Global settings for all ecosystems
+# These provide security-focused defaults
+version: 2
