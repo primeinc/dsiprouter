@@ -1,5 +1,8 @@
 # dSIPRouter Platform
 
+[![CodeQL](https://github.com/dopensource/dsiprouter/workflows/CodeQL%20Security%20Analysis/badge.svg)](https://github.com/dopensource/dsiprouter/actions/workflows/codeql.yml)
+[![CI - Lint and Test](https://github.com/dopensource/dsiprouter/workflows/CI%20-%20Lint%20and%20Test/badge.svg)](https://github.com/dopensource/dsiprouter/actions/workflows/ci-lint-test.yml)
+[![Trivy Security Scan](https://github.com/dopensource/dsiprouter/workflows/Trivy%20Security%20Scan/badge.svg)](https://github.com/dopensource/dsiprouter/actions/workflows/trivy-scan.yml)
 
 [<p align="center"><img src="docs/dsiprouter_300px.png" alt="dSIPRouter Logo" width="300"/></p>](https://dsiprouter.org)
 
@@ -48,6 +51,15 @@ You can test out the API using the demo system.  We have defined a [Postman](htt
 
 You can find our documentation online: [dSIPRouter Documentation](https://dsiprouter.readthedocs.io/en/latest)
 For a list of updates and changes refer to our [Changelog](CHANGELOG.md)
+
+#### Project Documentation
+
+- **[Repository Overview](docs/repo-overview.md)** - Technical stack analysis and component mapping
+- **[Architecture Guide](docs/architecture.md)** - System architecture, integration points, and design patterns  
+- **[Security Review](docs/security-review.md)** - Security posture assessment and hardening recommendations
+- **[Testing Strategy](docs/testing-strategy.md)** - Test coverage analysis and implementation roadmap
+- **[Technical Debt Backlog](docs/tech-debt.md)** - Prioritized improvement opportunities  
+- **[Operational Readiness](docs/operational-readiness.md)** - Deployment, backup, and maintenance procedures
 
 ### Contributing
 

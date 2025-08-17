@@ -1,0 +1,248 @@
+name: "Generate SBOM"
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  schedule:
+    - cron: '0 6 * * 1'  # Weekly on Monday at 6 AM UTC
+  workflow_dispatch:  # Allow manual trigger
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  generate-sbom:
+    name: Generate Software Bill of Materials
+    runs-on: ubuntu-latest
+    continue-on-error: true  # Non-blocking initially
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+
+    - name: Install SBOM generation tools
+      run: |
+        # Install cyclonedx-bom for Python SBOM generation
+        pip install cyclonedx-bom
+        
+        # Install syft for comprehensive SBOM generation
+        curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+
+    - name: Create SBOM directory
+      run: |
+        mkdir -p sbom
+
+    - name: Generate Python SBOM (CycloneDX format)
+      run: |
+        # Generate SBOM for GUI application
+        if [ -f gui/requirements.txt ]; then
+          echo "Generating SBOM for GUI application..."
+          cyclonedx-py --input-file gui/requirements.txt --output-format json --output-file sbom/dsiprouter-gui-sbom.json
+          cyclonedx-py --input-file gui/requirements.txt --output-format xml --output-file sbom/dsiprouter-gui-sbom.xml
+        fi
+        
+        # Generate SBOM for documentation
+        if [ -f docs/requirements.txt ]; then
+          echo "Generating SBOM for documentation..."
+          cyclonedx-py --input-file docs/requirements.txt --output-format json --output-file sbom/dsiprouter-docs-sbom.json
+        fi
+
+    - name: Generate comprehensive SBOM with Syft
+      run: |
+        # Generate comprehensive SBOM of the entire repository
+        syft dir:. -o spdx-json=sbom/dsiprouter-full-sbom.spdx.json
+        syft dir:. -o cyclonedx-json=sbom/dsiprouter-full-sbom-cyclonedx.json
+        
+        # Generate SBOM for Python packages specifically
+        if [ -f gui/requirements.txt ]; then
+          syft file:gui/requirements.txt -o spdx-json=sbom/dsiprouter-python-deps-sbom.spdx.json
+        fi
+
+    - name: Generate Docker SBOM (if Dockerfile exists)
+      run: |
+        if [ -f docker/dsiprouter/dockerfile ]; then
+          echo "Generating SBOM for Docker image..."
+          # Build the image first
+          docker build -f docker/dsiprouter/dockerfile -t dsiprouter:sbom-scan .
+          
+          # Generate SBOM from Docker image
+          syft dsiprouter:sbom-scan -o spdx-json=sbom/dsiprouter-docker-sbom.spdx.json
+          syft dsiprouter:sbom-scan -o cyclonedx-json=sbom/dsiprouter-docker-sbom-cyclonedx.json
+        fi
+
+    - name: Generate SBOM summary
+      run: |
+        echo "# Software Bill of Materials (SBOM) Summary" > sbom/README.md
+        echo "" >> sbom/README.md
+        echo "Generated on: $(date -u)" >> sbom/README.md
+        echo "Repository: ${{ github.repository }}" >> sbom/README.md
+        echo "Commit: ${{ github.sha }}" >> sbom/README.md
+        echo "" >> sbom/README.md
+        echo "## Files Generated" >> sbom/README.md
+        echo "" >> sbom/README.md
+        
+        for file in sbom/*.json sbom/*.xml sbom/*.spdx.json; do
+          if [ -f "$file" ]; then
+            filename=$(basename "$file")
+            size=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file")
+            echo "- **$filename** (${size} bytes)" >> sbom/README.md
+          fi
+        done
+        
+        echo "" >> sbom/README.md
+        echo "## Component Summary" >> sbom/README.md
+        echo "" >> sbom/README.md
+        
+        # Count components in each SBOM
+        for file in sbom/*.json; do
+          if [ -f "$file" ] && grep -q "components" "$file"; then
+            filename=$(basename "$file")
+            component_count=$(jq '.components | length' "$file" 2>/dev/null || echo "N/A")
+            echo "- **$filename**: $component_count components" >> sbom/README.md
+          fi
+        done
+
+    - name: Validate SBOM files
+      run: |
+        echo "Validating generated SBOM files..."
+        
+        for file in sbom/*.json; do
+          if [ -f "$file" ]; then
+            echo "Validating $file..."
+            if jq empty "$file" 2>/dev/null; then
+              echo "✓ Valid JSON: $file"
+            else
+              echo "✗ Invalid JSON: $file"
+            fi
+          fi
+        done
+        
+        for file in sbom/*.xml; do
+          if [ -f "$file" ]; then
+            echo "Validating $file..."
+            if xmllint --noout "$file" 2>/dev/null; then
+              echo "✓ Valid XML: $file"
+            else
+              echo "✗ Invalid XML: $file" 
+            fi
+          fi
+        done
+
+    - name: Upload SBOM artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: dsiprouter-sbom-${{ github.sha }}
+        path: sbom/
+        retention-days: 90
+
+    - name: Create SBOM summary for PR
+      if: github.event_name == 'pull_request'
+      run: |
+        echo "## 📋 Software Bill of Materials (SBOM) Generated" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "SBOM files have been generated for this pull request:" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        
+        ls -la sbom/ | grep -E '\.(json|xml|spdx)' | while read line; do
+          filename=$(echo $line | awk '{print $9}')
+          size=$(echo $line | awk '{print $5}')
+          echo "- 📄 **$filename** ($size bytes)" >> $GITHUB_STEP_SUMMARY
+        done
+        
+        echo "" >> $GITHUB_STEP_SUMMARY
+        echo "**Download artifacts from the workflow run to access SBOM files.**" >> $GITHUB_STEP_SUMMARY
+
+    - name: Comment PR with SBOM info
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v6
+      with:
+        script: |
+          const fs = require('fs');
+          const path = require('path');
+          
+          // Read SBOM directory
+          const sbomDir = 'sbom';
+          const files = fs.readdirSync(sbomDir);
+          const sbomFiles = files.filter(f => f.endsWith('.json') || f.endsWith('.xml') || f.endsWith('.spdx.json'));
+          
+          let comment = '## 📋 SBOM Generation Complete\n\n';
+          comment += `Generated ${sbomFiles.length} SBOM files for security and compliance:\n\n`;
+          
+          sbomFiles.forEach(file => {
+            const stats = fs.statSync(path.join(sbomDir, file));
+            comment += `- **${file}** (${stats.size} bytes)\n`;
+          });
+          
+          comment += '\n**Note**: SBOM files are available as workflow artifacts and can be used for:\n';
+          comment += '- Vulnerability scanning\n';
+          comment += '- License compliance\n';
+          comment += '- Supply chain security analysis\n';
+          
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: comment
+          });
+
+  analyze-dependencies:
+    name: Analyze Dependencies
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+
+    - name: Analyze Python dependencies
+      run: |
+        if [ -f gui/requirements.txt ]; then
+          echo "## Python Dependencies Analysis" > dependency-analysis.md
+          echo "" >> dependency-analysis.md
+          
+          echo "### GUI Application Dependencies" >> dependency-analysis.md
+          echo "" >> dependency-analysis.md
+          
+          # Count total dependencies
+          total_deps=$(cat gui/requirements.txt | grep -v '^#' | grep -v '^$' | wc -l)
+          echo "**Total dependencies**: $total_deps" >> dependency-analysis.md
+          echo "" >> dependency-analysis.md
+          
+          # List major frameworks and libraries
+          echo "### Major Frameworks Detected" >> dependency-analysis.md
+          echo "" >> dependency-analysis.md
+          
+          if grep -q -i flask gui/requirements.txt; then
+            flask_version=$(grep -i flask gui/requirements.txt | head -1)
+            echo "- **Web Framework**: $flask_version" >> dependency-analysis.md
+          fi
+          
+          if grep -q -i sqlalchemy gui/requirements.txt; then
+            sql_version=$(grep -i sqlalchemy gui/requirements.txt | head -1)
+            echo "- **ORM**: $sql_version" >> dependency-analysis.md
+          fi
+          
+          if grep -q -i crypto gui/requirements.txt; then
+            crypto_libs=$(grep -i crypto gui/requirements.txt)
+            echo "- **Cryptography**: Found crypto libraries" >> dependency-analysis.md
+          fi
+        fi
+
+    - name: Upload dependency analysis
+      uses: actions/upload-artifact@v3
+      with:
+        name: dependency-analysis-${{ github.sha }}
+        path: dependency-analysis.md

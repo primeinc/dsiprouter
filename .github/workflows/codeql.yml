@@ -1,0 +1,62 @@
+name: "CodeQL Security Analysis"
+
+on:
+  push:
+    branches: [ "main", "master", "develop" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  schedule:
+    - cron: '30 1 * * 2'  # Run weekly on Tuesday at 1:30 AM UTC
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+jobs:
+  analyze:
+    name: Analyze Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    continue-on-error: true  # Non-blocking initially
+    
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ 'python', 'javascript' ]
+        # Detect: Python (Flask GUI), JavaScript (if any frontend JS)
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Initialize CodeQL
+      uses: github/codeql-action/init@v3
+      with:
+        languages: ${{ matrix.language }}
+        # Override default queries to include more security checks
+        queries: security-extended,security-and-quality
+
+    # For Python, we don't need to build, but we'll install dependencies
+    # to improve analysis accuracy
+    - name: Install Python dependencies
+      if: matrix.language == 'python'
+      run: |
+        python -m pip install --upgrade pip
+        if [ -f gui/requirements.txt ]; then
+          pip install -r gui/requirements.txt || echo "Some dependencies failed to install, continuing..."
+        fi
+        if [ -f docs/requirements.txt ]; then
+          pip install -r docs/requirements.txt || echo "Docs dependencies failed to install, continuing..."
+        fi
+
+    - name: Perform CodeQL Analysis
+      uses: github/codeql-action/analyze@v3
+      with:
+        category: "/language:${{matrix.language}}"
+
+    - name: Upload SARIF results
+      if: always()
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ../results/${{ matrix.language }}.sarif
